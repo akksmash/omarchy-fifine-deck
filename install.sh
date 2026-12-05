@@ -43,7 +43,7 @@ if [ "$UNINSTALL" = 1 ]; then
   rm -rf "$APPDIR"
   rm -f "$PREFIX/share/applications/fifine-deck-editor.desktop"
   say "removed. Your config in ~/.config/fifine-deck was left alone."
-  say "The udev rule needs root: sudo rm -f /etc/udev/rules.d/99-fifine-deck.rules"
+  say "The udev rule needs root: sudo rm -f /etc/udev/rules.d/70-fifine-deck.rules"
   exit 0
 fi
 
