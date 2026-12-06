@@ -21,7 +21,8 @@ import subprocess
 NAME = "linux"
 UNIT = "fifine-deckd.service"
 LEGACY_UNITS = ("fifine-deck-icons.service",)
-UDEV_RULE = "/etc/udev/rules.d/99-fifine-deck.rules"
+UDEV_RULE = "/etc/udev/rules.d/70-fifine-deck.rules"
+PREVIOUS_UDEV = "/etc/udev/rules.d/99-fifine-deck.rules"
 LEGACY_UDEV = "/etc/udev/rules.d/99-fifine-d6.rules"
 
 UNIT_DIR = os.path.expanduser("~/.config/systemd/user")
@@ -55,8 +56,7 @@ WantedBy=graphical-session.target
 def udev_text(devices) -> str:
     lines = [
         "# Deck devices: grant the logged-in user the hidraw nodes.",
-        "# OWNER is set as well as uaccess because uaccess ACLs are applied by",
-        "# systemd-logind on hotplug only, and do not appear on `udevadm trigger`.",
+        "# Install before systemd seat-late rules so uaccess ACLs are applied.",
         "",
     ]
     for d in devices:
@@ -77,13 +77,15 @@ def _run(argv, **kw):
 def install_udev(devices, *, sudo: bool = True) -> tuple[bool, str]:
     """Write the udev rule. Needs root, so this shells out to sudo."""
     text = udev_text(devices)
-    tmp = "/tmp/99-fifine-deck.rules"
+    tmp = "/tmp/70-fifine-deck.rules"
     with open(tmp, "w") as f:
         f.write(text)
     pre = ["sudo"] if sudo and os.geteuid() != 0 else []
     r = _run(pre + ["install", "-m", "0644", tmp, UDEV_RULE])
     if r.returncode != 0:
         return False, f"could not write {UDEV_RULE} (need root)"
+    if os.path.exists(PREVIOUS_UDEV):
+        _run(pre + ["rm", "-f", PREVIOUS_UDEV])
     _run(pre + ["udevadm", "control", "--reload-rules"])
     _run(pre + ["udevadm", "trigger"])
     msg = f"installed {UDEV_RULE}"

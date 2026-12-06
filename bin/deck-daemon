@@ -86,7 +86,10 @@ class Daemon:
             log(f"drawing {len(tiles)} icons ({why}, prime={strategy})...")
             dev.prime(strategy, tiles if strategy == "full" else None,
                       pace=self.settings["prime_pace"])
-            if self.settings["draw_after_prime"]:
+            if (
+                not self.profile.requires_priming
+                or self.settings["draw_after_prime"]
+            ):
                 log(f"primed; drawing with key_delay={self.settings['key_delay']}")
                 dev.draw(tiles, sweeps=self.settings["sweeps"],
                          key_delay=self.settings["key_delay"],
@@ -127,7 +130,7 @@ class Daemon:
 
         if self.settings["draw_on_attach"] and self.mode == "run":
             settle = self.settings["attach_settle_secs"]
-            if settle:
+            if settle and self.profile.requires_attach_settle:
                 log(f"settling {settle}s before drawing...")
                 time.sleep(settle)
             self.last_draw = 0           # an attach always earns a draw
@@ -169,7 +172,7 @@ class Daemon:
         missing_logged = False
         while True:
             try:
-                dev = open_deck(self.profile)
+                dev = open_deck()
             except DeckNotFound as e:
                 if not missing_logged:
                     log(f"waiting for a deck ({e})" if self.mode != "run"
@@ -183,6 +186,8 @@ class Daemon:
                 continue
 
             missing_logged = False
+            self.profile = dev.profile
+            self.reload_config(initial=True)
             try:
                 if self.session(dev) == "stop":
                     return 0
