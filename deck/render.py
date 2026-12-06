@@ -20,8 +20,9 @@ import sys
 import tempfile
 
 from .paths import ART_DIR, CACHE_DIR
+from .devices import ScreenGeometry
 
-__all__ = ["tile", "solid_tile", "reencode", "render_all", "preview_png",
+__all__ = ["encode_image", "tile", "solid_tile", "reencode", "render_all", "preview_png",
            "art_path", "permute_art", "magick", "have_magick"]
 
 _MAGICK = None
@@ -132,39 +133,105 @@ def _cache_key(key, spec, size, fmt, rotate, use_art, max_bytes) -> str:
 
 # -- public ----------------------------------------------------------------
 
+def _encode(args, *, geometry, rotate, fmt, max_bytes) -> bytes:
+    """Apply canvas geometry and encode an already composed image."""
+    base = args + [
+        "-background", "black",
+        "-alpha", "remove",
+        "-alpha", "off",
+        "-gravity", "northwest",
+        "-extent",
+        f"{geometry.width}x{geometry.height}"
+        f"{-geometry.x:+d}{-geometry.y:+d}",
+        "-rotate", str(rotate),
+    ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "encoded")
+        for q in (92, 82, 72, 62, 54, 46, 38, 30, 24, 18):
+            _run(base + ["-quality", str(q), f"{fmt}:{path}"])
+            if fmt != "JPEG" or os.path.getsize(path) <= max_bytes:
+                break
+        with open(path, "rb") as f:
+            return f.read()
+
+
+def encode_image(image, *, size: int = 85, fmt: str = "JPEG",
+                 rotate: int = 180, max_bytes: int = 2300,
+                 geometry=None) -> bytes:
+    """Encode an image without adding styling.
+
+    Accepts a filename or encoded image bytes. Resizes to the content
+    area, applies canvas offsets and rotation, and encodes for the device.
+    """
+    geometry = (geometry or ScreenGeometry()).resolve(size)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        if isinstance(image, bytes):
+            source = os.path.join(tmp, "source")
+            with open(source, "wb") as f:
+                f.write(image)
+        else:
+            source = os.fspath(image)
+
+        return _encode(
+            [
+                source,
+                "-resize",
+                f"{geometry.content_width}x{geometry.content_height}!",
+            ],
+            geometry=geometry,
+            rotate=rotate,
+            fmt=fmt,
+            max_bytes=max_bytes,
+        )
+
+
 def tile(key: int, spec: dict, *, size: int = 85, fmt: str = "JPEG",
          rotate: int = 180, max_bytes: int = 2300, use_art: bool = True,
-         art_key: int | None = None) -> bytes:
+         art_key: int | None = None,
+         geometry=None) -> bytes:
     """Encoded image for one key face.
 
     `art_key` says which key's artwork to draw, when that differs from the key
     being drawn. The editor uses it to preview a pending drag-and-drop swap
     without moving any files: nothing on disk changes until the user saves.
     """
+    geometry = (geometry or ScreenGeometry()).resolve(size)
     art_key = key if art_key is None else art_key
     ext = "bmp" if fmt == "BMP" else "jpg"
     os.makedirs(CACHE_DIR, exist_ok=True)
     path = os.path.join(
         CACHE_DIR,
         f"t_{_cache_key(art_key, spec, size, fmt, rotate, use_art, max_bytes)}.{ext}")
+    if geometry is not None:
+        geometry_hash = hashlib.sha1(
+            repr(geometry).encode()
+        ).hexdigest()[:12]
+        path = path[:-4] + "_" + geometry_hash + path[-4:]
+
     if os.path.exists(path):
         with open(path, "rb") as f:
             return f.read()
+
+    width = geometry.content_width
+    height = geometry.content_height
+    size = min(width, height)
 
     accent = spec.get("color") or "#8ab4f8"
     glyph = spec.get("icon", "")
     caption = _caption_of(spec)
     lines = caption.count("\n") + 1
     cpt = int(size * (0.165 if lines > 1 else 0.20))
-    scrim_y = int(size * (0.60 if lines > 1 else 0.66))
+    scrim_y = int(height * (0.60 if lines > 1 else 0.66))
 
     art = art_path(art_key)
     if use_art and os.path.exists(art):
-        args = [art, "-resize", f"{size}x{size}!"]
+        args = [art, "-resize", f"{width}x{height}!"]
     else:
         top, bottom = _shade(accent, 1.18), _shade(accent, 0.52)
         gpt = int(size * (0.36 if lines > 1 else 0.44))
-        args = ["-size", f"{size}x{size}", f"gradient:{top}-{bottom}"]
+        args = ["-size", f"{width}x{height}", f"gradient:{top}-{bottom}"]
         if glyph:
             gf = _font("glyph")
             args += (["-font", gf] if gf else []) + [
@@ -172,7 +239,7 @@ def tile(key: int, spec: dict, *, size: int = 85, fmt: str = "JPEG",
                 "-annotate", f"+0+{int(size * 0.045)}", glyph]
 
     args += ["-fill", "rgba(0,0,0,0.58)", "-draw",
-             f"rectangle 0,{scrim_y} {size},{size}"]
+             f"rectangle 0,{scrim_y} {width},{height}"]
     if caption:
         tf = _font("text")
         args += (["-font", tf] if tf else []) + [
@@ -180,15 +247,17 @@ def tile(key: int, spec: dict, *, size: int = 85, fmt: str = "JPEG",
             "-gravity", "south", "-fill", "white",
             "-annotate", f"+0+{int(size * 0.035)}", caption]
 
-    base = args + ["-rotate", str(rotate), "-alpha", "off"]
-    # Tiles much over ~2.5KB get dropped by the device: only the tail of a batch
-    # survives. Step quality down until the tile fits that envelope.
-    for q in (92, 82, 72, 62, 54, 46, 38, 30, 24, 18):
-        _run(base + ["-quality", str(q), f"{fmt}:{path}"])
-        if fmt != "JPEG" or os.path.getsize(path) <= max_bytes:
-            break
-    with open(path, "rb") as f:
-        return f.read()
+    data = _encode(
+        args,
+        geometry=geometry,
+        rotate=rotate,
+        fmt=fmt,
+        max_bytes=max_bytes,
+    )
+    with open(path, "wb") as f:
+        f.write(data)
+    return data
+
 
 
 _solid: dict[tuple, bytes] = {}
@@ -232,8 +301,10 @@ def render_all(keys: dict, profile, *, use_art: bool = True,
     return {k: tile(k, keys.get(k, {}), size=profile.tile, fmt=profile.image,
                     rotate=profile.rotate, max_bytes=profile.max_tile_bytes,
                     use_art=use_art,
-                    art_key=(art_map or {}).get(k, k))
-            for k in profile.key_range}
+                    art_key=(art_map or {}).get(k, k),
+                    geometry=profile.screen_geometry(k))
+            for k in profile.screen_range
+            if k in profile.key_range or k in keys}
 
 
 def preview_png(key: int, spec: dict, profile, out_path: str, *,
@@ -242,7 +313,8 @@ def preview_png(key: int, spec: dict, profile, out_path: str, *,
     """An upright PNG of one key face, for the editor and for --preview."""
     data = tile(key, spec, size=profile.tile, fmt=profile.image,
                 rotate=profile.rotate, max_bytes=profile.max_tile_bytes,
-                use_art=use_art, art_key=art_key)
+                use_art=use_art, art_key=art_key,
+                geometry=profile.screen_geometry(key))
     tmp = os.path.join(tempfile.gettempdir(), f"pv_src_{key}.jpg")
     with open(tmp, "wb") as f:
         f.write(data)

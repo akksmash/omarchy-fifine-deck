@@ -89,6 +89,8 @@ class CrtDriver(Driver):
         Deliberately no CONNECT: it clears the screens, and key events arrive
         perfectly well without it.
         """
+        if not self.profile.requires_key_activation:
+            return
         self._cmd(crt(*_a("MOD"), 0x00, 0x00, 0x30 + MODE_KEYS))
         time.sleep(0.2)
 
@@ -110,7 +112,15 @@ class CrtDriver(Driver):
                 break
             if j + len(ACK_PREFIX) + 1 >= len(buf):
                 break                      # truncated; keep for the next read
-            yield buf[j + 9], buf[j + 10]
+            key = buf[j + 9]
+            p = self.profile
+            if p.screen_map is not None and key in p.screen_map:
+                key = p.key_for_screen(key)
+            if (
+                key in p.key_range
+                and p.screen_geometry(key).pressable
+            ):
+                yield key, buf[j + 10]
             i = j + 11
         # Retain only a possible partial tail, never an unbounded backlog.
         self._buf = buf[max(i, len(buf) - len(ACK_PREFIX) - 1):]
@@ -149,6 +159,25 @@ class CrtDriver(Driver):
         time.sleep(0.25)
 
     def clear(self) -> None:
+        if self.profile.live_updates:
+            from .. import render
+
+            p = self.profile
+            encoded = {}
+            tiles = {}
+            for key in p.screen_range:
+                geometry = p.screen_geometry(key)
+                if geometry not in encoded:
+                    encoded[geometry] = render.encode_image(
+                        b"P6\n1 1\n255\n\x00\x00\x00",
+                        size=p.tile, fmt=p.image,
+                        rotate=p.rotate,
+                        max_bytes=p.max_tile_bytes,
+                        geometry=geometry,
+                    )
+                tiles[key] = encoded[geometry]
+            self.draw(tiles)
+            return
         self._begin(MODE_DISPLAY, self.profile.packet)
         self._cmd(crt(*_a("STP")))
 
@@ -161,6 +190,9 @@ class CrtDriver(Driver):
         """
         if strategy not in PRIME_STRATEGIES:
             raise ValueError(f"unknown prime strategy {strategy!r}")
+
+        if not self.profile.requires_priming:
+            return
 
         p = self.profile
         geometries = ((p.tile, p.packet), (p.tile + 10, p.packet * 2))
@@ -219,7 +251,19 @@ class CrtDriver(Driver):
         workaround for a cause still not understood, not a fix.
         """
         p = self.profile
-        screens = list(range(1, p.keys + 1))
+        if p.live_updates:
+            if clear_first:
+                self.clear()
+            screens = sorted(
+                p.screen_index(key) for key in tiles
+                if key in p.screen_range
+            )
+            self._draw_group(screens, tiles, sweeps, 0, 0)
+            return
+
+        screens = sorted(
+            p.screen_index(key) for key in p.screen_range
+        )
         groups = ([screens] if batch <= 0 else
                   [screens[i:i + batch] for i in range(0, len(screens), batch)])
 
@@ -246,4 +290,5 @@ class CrtDriver(Driver):
                 # The device evicts the EARLIEST images of a batch when pushed
                 # faster than it commits them to the panels: with 50ms here only
                 # the last 9-10 screens survived. Give it time to land each one.
-                time.sleep(key_delay)
+                if key_delay:
+                    time.sleep(key_delay)
